@@ -97,6 +97,68 @@ def _remove_codex_hook(hooks_path: Path) -> None:
         hooks_path.unlink()
 
 
+def _is_funes_pro_claude_hook(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return False
+    for h in hooks:
+        if not isinstance(h, dict):
+            continue
+        cmd = str(h.get("command") or "")
+        args = h.get("args")
+        args_str = " ".join(str(x) for x in args) if isinstance(args, list) else ""
+        if "funes_pro_hook.py" in cmd or "funes_pro_hook.py" in args_str:
+            return True
+    return False
+
+
+def _remove_claude_mcp(mcp_json_path: Path, server_name: str) -> None:
+    if not mcp_json_path.is_file():
+        return
+    data = json.loads(mcp_json_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return
+    servers = data.get("mcpServers")
+    if isinstance(servers, dict):
+        servers.pop(server_name, None)
+        if not servers:
+            data.pop("mcpServers", None)
+    if data:
+        mcp_json_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+    else:
+        mcp_json_path.unlink()
+
+
+def _remove_claude_hooks(settings_path: Path) -> None:
+    if not settings_path.is_file():
+        return
+    data = json.loads(settings_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        return
+    hooks_map = data.get("hooks")
+    if isinstance(hooks_map, dict):
+        for event_name in ("Stop", "SubagentStop"):
+            lst = hooks_map.get(event_name)
+            if isinstance(lst, list):
+                remaining = [e for e in lst if not _is_funes_pro_claude_hook(e)]
+                if remaining:
+                    hooks_map[event_name] = remaining
+                else:
+                    hooks_map.pop(event_name, None)
+        if not hooks_map:
+            data.pop("hooks", None)
+    if data:
+        settings_path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+    else:
+        settings_path.unlink()
+
+
 def _clean_plugins_json(project_root: Path) -> None:
     plugins_json = project_root / ".agents" / "plugins.json"
     plugins_dir = project_root / ".agents" / "plugins"
@@ -145,6 +207,7 @@ def uninstall_project(project_dir: Path, slug_override: str | None = None, purge
         "tools/funes_pro_mcp.py",
         f"tools/{fp.CONFIG_FILENAME}",
         "search_project_memory.bat",
+        f".claude/rules/{slug}-funes.md",
     ):
         target = project_root / rel
         if target.is_file():
@@ -163,6 +226,8 @@ def uninstall_project(project_dir: Path, slug_override: str | None = None, purge
     _clean_plugins_json(project_root)
     _remove_codex_config_section(project_root / ".codex" / "config.toml", toml_key)
     _remove_codex_hook(project_root / ".codex" / "hooks.json")
+    _remove_claude_mcp(project_root / ".mcp.json", f"{slug}-funes")
+    _remove_claude_hooks(project_root / ".claude" / "settings.local.json")
 
     # Remove empty dirs created solely by Funes-Pro.
     for maybe_empty in (
@@ -170,6 +235,8 @@ def uninstall_project(project_dir: Path, slug_override: str | None = None, purge
         project_root / ".agents" / "skills",
         project_root / ".agents",
         project_root / ".codex",
+        project_root / ".claude" / "rules",
+        project_root / ".claude",
     ):
         try:
             if maybe_empty.is_dir() and not any(maybe_empty.iterdir()):

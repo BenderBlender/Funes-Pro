@@ -49,7 +49,7 @@ _AGY_USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\r?\n?([\s\S]*?)\r?\n?</USER_R
 _CODEX_HOOK_PROMPT_RE = re.compile(
     r'\A\s*<hook_prompt hook_run_id="[^"]*">[\s\S]*</hook_prompt>\s*\Z'
 )
-_HIT_HEADER_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})([^\]]*)\] (agy|codex) ")
+_HIT_HEADER_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2})([^\]]*)\] (agy|codex|claude|claude_code) ")
 _RFC3339_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:?\d{2})$"
 )
@@ -146,6 +146,10 @@ class FunesConfig:
         return self.funes_home / "spool" / "codex"
 
     @property
+    def spool_claude(self) -> Path:
+        return self.funes_home / "spool" / "claude"
+
+    @property
     def allowed_roots(self) -> tuple[str, ...]:
         roots = [normalize_path_for_match(str(self.project_root))]
         for extra in self.extra_roots:
@@ -164,7 +168,7 @@ class FunesConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "version": "1.0.0",
+            "version": "1.1.0",
             "project_name": self.project_name,
             "slug": self.slug,
             "project_root": str(self.project_root),
@@ -263,6 +267,7 @@ def ensure_runtime_dirs(cfg: FunesConfig) -> None:
         cfg.funes_home,
         cfg.spool_agy,
         cfg.spool_codex,
+        cfg.spool_claude,
         cfg.hub_cache,
         cfg.state_dir,
         cfg.cwds_dir,
@@ -733,6 +738,245 @@ def convert_codex_rollout(rollout_path: Path, harness: str = "codex") -> tuple[s
     return cwd, lines
 
 
+def _is_claude_marker(text: Any) -> bool:
+    return isinstance(text, str) and text.startswith("[Request interrupted")
+
+
+def _is_claude_harness_written(rec: dict[str, Any], msg: dict[str, Any] | None) -> bool:
+    if rec.get("isMeta") is True or rec.get("isCompactSummary") is True:
+        return True
+    origin = rec.get("origin")
+    if isinstance(origin, dict):
+        kind = origin.get("kind")
+        if isinstance(kind, str) and kind and kind != "human":
+            return True
+    if msg is None:
+        return False
+    content = msg.get("content")
+    if isinstance(content, str):
+        return _is_claude_marker(content)
+    if isinstance(content, list) and content:
+        for elem in content:
+            if not isinstance(elem, dict) or elem.get("type") != "text":
+                return False
+            if not _is_claude_marker(elem.get("text")):
+                return False
+        return True
+    return False
+
+
+def _claude_content_to_blocks(content: Any) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    if isinstance(content, str):
+        if _is_non_blank(content):
+            blocks.append({"block_type": "text", "text": content})
+        return blocks
+    if not isinstance(content, list):
+        return blocks
+    for elem in content:
+        if not isinstance(elem, dict):
+            continue
+        et = elem.get("type")
+        if et in ("text", "thinking"):
+            val = elem.get(et)
+            if _is_non_blank(val):
+                blocks.append({"block_type": et, "text": val})
+        elif et == "tool_use":
+            args_val = elem["input"] if "input" in elem else {}
+            blk: dict[str, Any] = {
+                "block_type": "tool_use",
+                "text": _compact_json(args_val),
+            }
+            if isinstance(elem.get("name"), str):
+                blk["tool_name"] = elem["name"]
+            if isinstance(elem.get("id"), str):
+                blk["tool_use_id"] = elem["id"]
+            blocks.append(blk)
+        elif et == "tool_result":
+            raw_c = elem.get("content")
+            if isinstance(raw_c, str):
+                text = raw_c
+            elif isinstance(raw_c, list):
+                parts: list[str] = []
+                for part in raw_c:
+                    if isinstance(part, dict):
+                        if part.get("type") == "text":
+                            tval = part.get("text")
+                            parts.append(tval if isinstance(tval, str) else "")
+                    elif isinstance(part, str):
+                        parts.append(part)
+                text = "\n".join(parts)
+            else:
+                text = ""
+            if _is_non_blank(text):
+                blk = {"block_type": "tool_result", "text": text}
+                if isinstance(elem.get("tool_use_id"), str):
+                    blk["tool_use_id"] = elem["tool_use_id"]
+                if isinstance(elem.get("is_error"), bool):
+                    blk["is_error"] = elem["is_error"]
+                blocks.append(blk)
+    return blocks
+
+
+def read_claude_session_meta(
+    transcript_path: Path, max_lines: int = 25
+) -> tuple[str | None, str | None]:
+    sid: str | None = sanitize_id(transcript_path.stem)
+    cwd: str | None = None
+    try:
+        with transcript_path.open("r", encoding="utf-8", errors="replace") as f:
+            for i, line in enumerate(f):
+                if i >= max_lines:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(rec, dict) and _is_non_blank(rec.get("cwd")):
+                    cwd = str(rec["cwd"])
+                    break
+    except OSError:
+        return sid, None
+    return sid, cwd
+
+
+def convert_claude_transcript(
+    transcript_path: Path, harness: str = "claude"
+) -> tuple[str | None, list[str]]:
+    recs = _read_jsonl_records(transcript_path)
+    sid = sanitize_id(transcript_path.stem)
+    cwd: str | None = None
+    for r in recs:
+        if _is_non_blank(r.get("cwd")):
+            cwd = str(r["cwd"])
+            break
+
+    asked_ids: set[str] = set()
+    for r in recs:
+        msg = r.get("message")
+        if not isinstance(msg, dict) or not isinstance(msg.get("content"), list):
+            continue
+        for elem in msg["content"]:
+            if (
+                isinstance(elem, dict)
+                and elem.get("type") == "tool_use"
+                and elem.get("name") == "AskUserQuestion"
+                and isinstance(elem.get("id"), str)
+            ):
+                asked_ids.add(elem["id"])
+
+    items: list[dict[str, Any]] = []
+    last_ts = file_mtime_utc_z(transcript_path)
+
+    for r in recs:
+        rt = r.get("type")
+        answered = False
+        model: str | None = None
+        if rt in ("user", "assistant"):
+            msg_raw = r.get("message")
+            msg = msg_raw if isinstance(msg_raw, dict) else None
+            role = rt
+            if msg is not None and isinstance(msg.get("role"), str):
+                role = msg["role"]
+            if msg is not None and _is_non_blank(msg.get("model")):
+                model = str(msg["model"])
+            if rt == "user":
+                if _is_claude_harness_written(r, msg):
+                    role = "system"
+            elif r.get("isApiErrorMessage") is True or (
+                msg is not None and msg.get("model") == "<synthetic>"
+            ):
+                role = "system"
+            content = msg.get("content") if msg is not None else None
+            t_res = r.get("toolUseResult")
+            if isinstance(t_res, dict) and isinstance(t_res.get("answers"), dict) and t_res["answers"]:
+                answered = True
+        elif rt == "attachment":
+            att = r.get("attachment")
+            if (
+                not isinstance(att, dict)
+                or att.get("type") != "queued_command"
+                or att.get("commandMode") != "prompt"
+            ):
+                continue
+            origin = att.get("origin")
+            if origin is not None and not (isinstance(origin, dict) and origin.get("kind") == "human"):
+                continue
+            role = "user"
+            content = att.get("prompt")
+        else:
+            continue
+
+        blocks = _claude_content_to_blocks(content)
+        if answered:
+            blocks = [
+                {"block_type": "text", "text": blk["text"]}
+                if blk["block_type"] == "tool_result" and blk.get("tool_use_id") in asked_ids
+                else blk
+                for blk in blocks
+            ]
+        if not blocks:
+            continue
+        if role == "user" and any(blk["block_type"] == "tool_result" for blk in blocks):
+            role = "tool"
+
+        ts = normalize_utc_z(r.get("timestamp"), last_ts)
+        last_ts = ts
+        turn_uuid = str(r.get("uuid")) if isinstance(r.get("uuid"), str) else ""
+        parent_uuid = str(r.get("parentUuid")) if _is_non_blank(r.get("parentUuid")) else None
+        items.append(
+            {
+                "role": role,
+                "blocks": blocks,
+                "ts": ts,
+                "turn_uuid": turn_uuid or sanitize_id(f"{sid}-{len(items)}"),
+                "parent_uuid": parent_uuid,
+                "model": model if role == "assistant" else None,
+            }
+        )
+
+    tool_names: dict[str, str] = {}
+    for item in items:
+        for blk in item["blocks"]:
+            if blk["block_type"] == "tool_use" and blk.get("tool_use_id") and blk.get("tool_name"):
+                tool_names[blk["tool_use_id"]] = blk["tool_name"]
+
+    lines: list[str] = []
+    for seq, item in enumerate(items):
+        blocks: list[dict[str, Any]] = []
+        for blk in item["blocks"]:
+            if (
+                blk["block_type"] == "tool_result"
+                and "tool_name" not in blk
+                and blk.get("tool_use_id") in tool_names
+            ):
+                blk = dict(blk)
+                blk["tool_name"] = tool_names[blk["tool_use_id"]]
+            blocks.append(blk)
+        turn: dict[str, Any] = {
+            "format": 1,
+            "session_id": sid,
+            "turn_uuid": sanitize_id(item["turn_uuid"]),
+            "seq": seq,
+            "ts": item["ts"],
+            "role": item["role"],
+            "blocks": blocks,
+            "harness": harness,
+        }
+        if _is_non_blank(cwd):
+            turn["cwd"] = cwd
+        if item.get("parent_uuid"):
+            turn["parent_uuid"] = item["parent_uuid"]
+        if item.get("model"):
+            turn["model"] = item["model"]
+        lines.append(_compact_json(turn))
+
+    return cwd, lines
+
+
 def write_turns_atomic(dest_path: Path, lines: list[str], mtime_ns: int | None = None) -> None:
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     # Suffix MUST NOT end with `.jsonl` (funes rejects unknown `.jsonl` files inside a turns dir).
@@ -866,8 +1110,10 @@ def _extract_first_allowed_uri(workspace_uris_raw: Any, cfg: FunesConfig) -> str
     return None
 
 
-def discover_project_sessions(cfg: FunesConfig) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Return (agy_sessions, codex_sessions) filtered strictly to `cfg.allowed_roots`."""
+def discover_project_sessions(
+    cfg: FunesConfig,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return (agy_sessions, codex_sessions, claude_sessions) filtered strictly to `cfg.allowed_roots`."""
     home = _user_home()
     agy_found: dict[str, dict[str, Any]] = {}
 
@@ -933,7 +1179,36 @@ def discover_project_sessions(cfg: FunesConfig) -> tuple[list[dict[str, Any]], l
                     }
                 )
 
-    return sorted(agy_found.values(), key=lambda x: str(x["session_id"])), codex_found
+    claude_found: list[dict[str, Any]] = []
+    claude_cfg_env = os.environ.get("CLAUDE_CONFIG_DIR")
+    claude_projects = (Path(claude_cfg_env) if claude_cfg_env else (home / ".claude")) / "projects"
+    if claude_projects.is_dir():
+        for dirpath, dirnames, filenames in os.walk(claude_projects, followlinks=False):
+            # Never follow symlinks/reparse points.
+            dirnames[:] = sorted(
+                d for d in dirnames if not (Path(dirpath) / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if not fname.endswith(".jsonl") or fname == "journal.jsonl":
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink():
+                    continue
+                sid, cwd = read_claude_session_meta(fpath)
+                if is_allowed_workspace_path(cwd, cfg):
+                    claude_found.append(
+                        {
+                            "session_id": sid or fpath.stem,
+                            "cwd": cwd,
+                            "path": fpath,
+                        }
+                    )
+
+    return (
+        sorted(agy_found.values(), key=lambda x: str(x["session_id"])),
+        codex_found,
+        claude_found,
+    )
 
 
 def _model_cache_summary(cfg: FunesConfig) -> dict[str, Any]:
@@ -994,8 +1269,8 @@ def make_bootstrap_turn_lines(cfg: FunesConfig) -> list[str]:
 
 
 def cmd_check_sample(cfg: FunesConfig) -> int:
-    agy_list, codex_list = discover_project_sessions(cfg)
-    print(f"DISCOVERED: agy={len(agy_list)} codex={len(codex_list)}")
+    agy_list, codex_list, claude_list = discover_project_sessions(cfg)
+    print(f"DISCOVERED: agy={len(agy_list)} codex={len(codex_list)} claude={len(claude_list)}")
     sample_dir = get_tmp_dir(cfg) / "check_sample"
     if sample_dir.exists():
         for old in sample_dir.iterdir():
@@ -1019,6 +1294,16 @@ def cmd_check_sample(cfg: FunesConfig) -> int:
         )
         print(f"SAMPLE_CODEX: {s['session_id']} turns={len(lines)} cwd={cwd}")
         wrote += 1
+    if claude_list:
+        s = claude_list[0]
+        cwd, lines = convert_claude_transcript(s["path"])
+        write_turns_atomic(
+            sample_dir / f"claude_{sanitize_id(s['path'].stem)}.funes.jsonl",
+            lines,
+            s["path"].stat().st_mtime_ns,
+        )
+        print(f"SAMPLE_CLAUDE: {s['session_id']} turns={len(lines)} cwd={cwd}")
+        wrote += 1
     if wrote == 0:
         write_turns_atomic(sample_dir / f"{cfg.slug}_bootstrap.funes.jsonl", make_bootstrap_turn_lines(cfg))
         print("SAMPLE_BOOTSTRAP: 1 synthetic turn (0 prior sessions discovered)")
@@ -1037,8 +1322,11 @@ def cmd_seed(
     passes: int = 3,
 ) -> int:
     ensure_runtime_dirs(cfg)
-    agy_list, codex_list = discover_project_sessions(cfg)
-    print(f"DISCOVERED_SESSIONS[{cfg.slug}]: agy={len(agy_list)} codex={len(codex_list)}")
+    agy_list, codex_list, claude_list = discover_project_sessions(cfg)
+    print(
+        f"DISCOVERED_SESSIONS[{cfg.slug}]: "
+        f"agy={len(agy_list)} codex={len(codex_list)} claude={len(claude_list)}"
+    )
     expected_model = MULTILINGUAL_MODEL_ID if cfg.multilingual else ENGLISH_MODEL_ID
 
     with file_lock(cfg.index_lock_path, retries=5, delay_s=1.0) as locked:
@@ -1073,6 +1361,11 @@ def cmd_seed(
                     first = codex_list[0]
                     _, lines = convert_codex_rollout(first["path"])
                     bootstrap_file = bootstrap_dir / f"{first['path'].stem}.funes.jsonl"
+                    mtime_ns = first["path"].stat().st_mtime_ns
+                elif claude_list:
+                    first = claude_list[0]
+                    _, lines = convert_claude_transcript(first["path"])
+                    bootstrap_file = bootstrap_dir / f"{sanitize_id(first['path'].stem)}.funes.jsonl"
                     mtime_ns = first["path"].stat().st_mtime_ns
                 else:
                     lines = make_bootstrap_turn_lines(cfg)
@@ -1162,15 +1455,31 @@ def cmd_seed(
             codex_converted += 1
             codex_turns += len(lines)
 
+        claude_converted = 0
+        claude_turns = 0
+        for s in claude_list:
+            _, lines = convert_claude_transcript(s["path"])
+            if not lines:
+                continue
+            dest = cfg.spool_claude / f"{sanitize_id(s['path'].stem)}.funes.jsonl"
+            write_turns_atomic(dest, lines, s["path"].stat().st_mtime_ns)
+            claude_converted += 1
+            claude_turns += len(lines)
+
         print(
             f"STAGE_B_CONVERTED: agy={agy_converted} ({agy_turns} turns), "
-            f"codex={codex_converted} ({codex_turns} turns)"
+            f"codex={codex_converted} ({codex_turns} turns), "
+            f"claude={claude_converted} ({claude_turns} turns)"
         )
-        if agy_converted == 0 and codex_converted == 0:
+        if agy_converted == 0 and codex_converted == 0 and claude_converted == 0:
             print("STAGE_B_SKIPPED: no prior sessions to bulk-index yet.")
             return 0
 
-        for harness_name, count in (("agy", agy_converted), ("codex", codex_converted)):
+        for harness_name, count in (
+            ("agy", agy_converted),
+            ("codex", codex_converted),
+            ("claude", claude_converted),
+        ):
             if count == 0:
                 continue
             if full:
@@ -1220,7 +1529,11 @@ def cmd_export(cfg: FunesConfig, dest_dir: Path) -> int:
     elided_count = 0
     total_bytes = 0
 
-    for harness_name, spool_dir in (("agy", cfg.spool_agy), ("codex", cfg.spool_codex)):
+    for harness_name, spool_dir in (
+        ("agy", cfg.spool_agy),
+        ("codex", cfg.spool_codex),
+        ("claude", cfg.spool_claude),
+    ):
         if not spool_dir.is_dir():
             continue
         out_dir = dest_dir / harness_name
@@ -1322,7 +1635,7 @@ def main(argv: list[str] | None = None) -> int:
     p_seed.add_argument("--passes", type=int, default=3, help="Budgeted 60s passes per harness")
 
     p_index = sub.add_parser("index", help="Run funes index under lock (budgeted 60s pass by default)")
-    p_index.add_argument("--harness", choices=("agy", "codex"))
+    p_index.add_argument("--harness", choices=("agy", "codex", "claude"))
     p_index.add_argument("--full", action="store_true", help="Pass --yes to embed all pending chunks")
 
     p_status = sub.add_parser("status", help="Show memory status")
@@ -1335,7 +1648,7 @@ def main(argv: list[str] | None = None) -> int:
     p_recall.add_argument("--oneline", action="store_true")
     p_recall.add_argument("--type", dest="block_type", choices=("text", "thinking", "tool_use", "tool_result"))
     p_recall.add_argument("--role", choices=("user", "assistant", "tool", "system"))
-    p_recall.add_argument("--harness", choices=("agy", "codex"))
+    p_recall.add_argument("--harness", choices=("agy", "codex", "claude"))
     p_recall.add_argument("--since")
     p_recall.add_argument("--until")
     p_recall.add_argument("--raw", action="store_true")

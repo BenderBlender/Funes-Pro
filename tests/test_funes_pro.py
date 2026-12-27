@@ -92,6 +92,46 @@ class FunesProTestSuite(unittest.TestCase):
             + "\n",
             encoding="utf-8",
         )
+        (proj / ".mcp.json").write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "unrelated_mcp": {
+                            "type": "stdio",
+                            "command": "node",
+                            "args": ["other.js"],
+                        }
+                    }
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (proj / ".claude").mkdir(parents=True, exist_ok=True)
+        (proj / ".claude" / "settings.local.json").write_text(
+            json.dumps(
+                {
+                    "permissions": {"allow": ["Bash(ls:*)"]},
+                    "hooks": {
+                        "Stop": [
+                            {
+                                "hooks": [
+                                    {
+                                        "type": "command",
+                                        "command": "echo unrelated-claude-hook",
+                                        "timeout": 5,
+                                    }
+                                ]
+                            }
+                        ]
+                    },
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         return proj
 
     def _shared_engine_args(self) -> list[str]:
@@ -139,6 +179,20 @@ class FunesProTestSuite(unittest.TestCase):
         gi_lines = [l.strip() for l in (proj / ".gitignore").read_text(encoding="utf-8").splitlines()]
         self.assertIn("node_modules/", gi_lines)
         self.assertEqual(gi_lines.count("work/funes/"), 1)
+        self.assertEqual(gi_lines.count(".claude/settings.local.json"), 1)
+
+        # Claude Code non-destructive merge & idempotency checks.
+        mcp_json = json.loads((proj / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertIn("unrelated_mcp", mcp_json["mcpServers"])
+        self.assertIn("mockproj-funes", mcp_json["mcpServers"])
+        self.assertTrue((proj / ".claude" / "rules" / "mockproj-funes.md").is_file())
+        claude_settings = json.loads((proj / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
+        self.assertEqual(claude_settings["permissions"]["allow"], ["Bash(ls:*)"])
+        self.assertEqual(len(claude_settings["hooks"]["Stop"]), 2)
+        self.assertEqual(len(claude_settings["hooks"]["SubagentStop"]), 1)
+        self.assertIn("unrelated-claude-hook", json.dumps(claude_settings["hooks"]["Stop"]))
+        self.assertEqual(json.dumps(claude_settings["hooks"]["Stop"]).count("funes_pro_hook.py"), 1)
+        self.assertEqual(json.dumps(claude_settings["hooks"]["SubagentStop"]).count("funes_pro_hook.py"), 1)
 
         # Validate Codex CLI accepts the generated config via isolated CODEX_HOME (zero global edits).
         if TEST_CODEX and Path(TEST_CODEX).is_file():
@@ -183,6 +237,42 @@ class FunesProTestSuite(unittest.TestCase):
         self.assertEqual(len(hooks_after["hooks"]["Stop"]), 1)
         self.assertIn("unrelated-hook", json.dumps(hooks_after))
 
+        mcp_after = json.loads((proj / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertIn("unrelated_mcp", mcp_after["mcpServers"])
+        self.assertNotIn("mockproj-funes", mcp_after["mcpServers"])
+        self.assertFalse((proj / ".claude" / "rules" / "mockproj-funes.md").exists())
+        claude_after = json.loads((proj / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
+        self.assertEqual(claude_after["permissions"]["allow"], ["Bash(ls:*)"])
+        self.assertEqual(len(claude_after["hooks"]["Stop"]), 1)
+        self.assertIn("unrelated-claude-hook", json.dumps(claude_after))
+        self.assertNotIn("SubagentStop", claude_after["hooks"])
+
+        # Verify --no-claude skips Claude Code artifacts.
+        nc_proj = self.tmp_root / "NoClaudeProj"
+        nc_proj.mkdir(parents=True, exist_ok=True)
+        (nc_proj / "AGENTS.md").write_text("# Rules\n", encoding="utf-8")
+        self.assertEqual(
+            _install_with_args(
+                [
+                    "--project-dir",
+                    str(nc_proj),
+                    "--slug",
+                    "nocl",
+                    "--temp-dir",
+                    str(tmp_dir),
+                    "--no-claude",
+                    "--skip-seed",
+                    *self._shared_engine_args(),
+                ]
+            ),
+            0,
+        )
+        self.assertFalse((nc_proj / ".mcp.json").exists())
+        self.assertFalse((nc_proj / ".claude").exists())
+        self.assertNotIn(
+            ".claude/settings.local.json", (nc_proj / ".gitignore").read_text(encoding="utf-8")
+        )
+
         # Re-install and purge-data check (must never touch shared engine).
         self.assertEqual(_install_with_args(install_args), 0)
         self.assertEqual(uninstall_project.uninstall_project(proj, purge_data=True), 0)
@@ -203,15 +293,17 @@ class FunesProTestSuite(unittest.TestCase):
         self.assertFalse(fp.is_allowed_workspace_path(encoded_root + "2/sub", cfg))
         self.assertFalse(fp.is_allowed_workspace_path(str(self.tmp_root / "OtherProj"), cfg))
 
-        # Freshness banner & older-date tagging.
+        # Freshness banner & older-date tagging (agy, codex, claude).
         sample_out = (
             "[2025-01-01T10:00:00Z] agy proj/abc123 text  score=0.9\n"
+            "[2025-02-01T10:00:00Z] claude proj/ghi789 text  score=0.85\n"
             "[2029-05-05T10:00:00Z] codex proj/def456 text  score=0.8\n"
         )
         guarded = fp.apply_freshness_guard(sample_out, cfg, rules_date="2026-06-01")
         self.assertIn("[⚠ PROJECT ARCHIVE GUARD", guarded)
         self.assertIn("⚠ СТАРШЕ AGENTS.md", guarded.splitlines()[1])
-        self.assertNotIn("⚠ СТАРШЕ AGENTS.md", guarded.splitlines()[2])
+        self.assertIn("⚠ СТАРШЕ AGENTS.md", guarded.splitlines()[2])
+        self.assertNotIn("⚠ СТАРШЕ AGENTS.md", guarded.splitlines()[3])
 
         # Converter tests (Cyrillic UTF-8, <USER_REQUEST>, UTC Z, tool_name join).
         agy_src = self.tmp_root / "transcript.jsonl"
@@ -304,6 +396,114 @@ class FunesProTestSuite(unittest.TestCase):
         self.assertEqual(len(codex_lines), 3)
         self.assertEqual(json.loads(codex_lines[2])["blocks"][0]["tool_name"], "read_file")
 
+        # Claude Code converter (user, tool_use, tool_result backfill, human queued_command kept,
+        # task-notification & peer handback skipped).
+        claude_src = self.tmp_root / "claude-sess-1.jsonl"
+        claude_src.write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "uuid": "cu1",
+                            "timestamp": "2026-05-01T12:10:00Z",
+                            "cwd": str(proj),
+                            "message": {"role": "user", "content": "Проверь Claude Code память"},
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "uuid": "ca1",
+                            "parentUuid": "cu1",
+                            "timestamp": "2026-05-01T12:10:02Z",
+                            "cwd": str(proj),
+                            "message": {
+                                "role": "assistant",
+                                "model": "claude-sonnet-4",
+                                "content": [
+                                    {"type": "tool_use", "id": "tu-1", "name": "Read", "input": {"file": "AGENTS.md"}}
+                                ],
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "user",
+                            "uuid": "ct1",
+                            "parentUuid": "ca1",
+                            "timestamp": "2026-05-01T12:10:03Z",
+                            "cwd": str(proj),
+                            "message": {
+                                "role": "user",
+                                "content": [
+                                    {"type": "tool_result", "tool_use_id": "tu-1", "content": "rules ok", "is_error": False}
+                                ],
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "attachment",
+                            "uuid": "cq1",
+                            "timestamp": "2026-05-01T12:10:04Z",
+                            "cwd": str(proj),
+                            "attachment": {
+                                "type": "queued_command",
+                                "commandMode": "prompt",
+                                "origin": {"kind": "human"},
+                                "prompt": [{"type": "text", "text": "И сохрани вывод в лог"}],
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "attachment",
+                            "uuid": "ctask",
+                            "timestamp": "2026-05-01T12:10:05Z",
+                            "cwd": str(proj),
+                            "attachment": {
+                                "type": "queued_command",
+                                "commandMode": "task-notification",
+                                "prompt": "<task-notification>skip</task-notification>",
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                    json.dumps(
+                        {
+                            "type": "attachment",
+                            "uuid": "cpeer",
+                            "timestamp": "2026-05-01T12:10:06Z",
+                            "cwd": str(proj),
+                            "attachment": {
+                                "type": "queued_command",
+                                "commandMode": "prompt",
+                                "origin": {"kind": "peer"},
+                                "prompt": "peer handback skip",
+                            },
+                        },
+                        ensure_ascii=False,
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        c_cwd, claude_lines = fp.convert_claude_transcript(claude_src)
+        self.assertEqual(c_cwd, str(proj))
+        self.assertEqual(len(claude_lines), 4)
+        ct_tool = json.loads(claude_lines[2])
+        self.assertEqual(ct_tool["role"], "tool")
+        self.assertEqual(ct_tool["blocks"][0]["tool_name"], "Read")
+        ct_q = json.loads(claude_lines[3])
+        self.assertEqual(ct_q["role"], "user")
+        self.assertEqual(ct_q["blocks"][0]["text"], "И сохрани вывод в лог")
+
         # Export elides base64 data URIs cleanly.
         b64_blob = "A" * 160
         fp.ensure_runtime_dirs(cfg)
@@ -322,10 +522,11 @@ class FunesProTestSuite(unittest.TestCase):
         if not TEST_ENGINE:
             return
 
-        # Live binary index --check on converted agy + codex + bootstrap turns.
+        # Live binary index --check on converted agy + codex + claude + bootstrap turns.
         sample_dir = self.tmp_root / "index_check_sample"
         fp.write_turns_atomic(sample_dir / "agy.funes.jsonl", agy_lines)
         fp.write_turns_atomic(sample_dir / "codex.funes.jsonl", codex_lines)
+        fp.write_turns_atomic(sample_dir / "claude.funes.jsonl", claude_lines)
         fp.write_turns_atomic(sample_dir / "boot.funes.jsonl", fp.make_bootstrap_turn_lines(cfg))
 
         shared_cfg = fp.FunesConfig(
@@ -400,7 +601,7 @@ class FunesProTestSuite(unittest.TestCase):
         )
         hook_py = proj / "tools" / "funes_pro_hook.py"
 
-        for harness, expected_json in (("agy", {"decision": "stop"}), ("codex", {})):
+        for harness, expected_out in (("agy", {"decision": "stop"}), ("codex", {}), ("claude", None)):
             payload = json.dumps({"cwd": str(self.tmp_root / "Unrelated"), "conversationId": "x1"}).encode(
                 "utf-8"
             )
@@ -416,7 +617,10 @@ class FunesProTestSuite(unittest.TestCase):
             elapsed = time.perf_counter() - t0
             self.assertEqual(res.returncode, 0)
             self.assertLess(elapsed, 2.0)
-            self.assertEqual(json.loads(res.stdout.decode("utf-8").strip()), expected_json)
+            if expected_out is None:
+                self.assertEqual(res.stdout, b"")
+            else:
+                self.assertEqual(json.loads(res.stdout.decode("utf-8").strip()), expected_out)
 
         # Allow detached worker briefly to write skip log (if engine exists).
         time.sleep(0.5)

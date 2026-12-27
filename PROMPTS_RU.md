@@ -15,7 +15,7 @@
 2. Запусти:
    python -B -X utf8 "<ПУТЬ_К_FUNES_PRO>\install_project.py" --project-dir "<ПУТЬ_К_ПРОЕКТУ>" --rules-file "AGENTS.md" --temp-dir "<ПУТЬ_К_ВРЕМЕННОЙ_ПАПКЕ>"
 3. Проверь, что `tools/funes_pro.py doctor` вернул exit 0, `locked_embedding_model` = `intfloat/multilingual-e5-small`, `userprofile_dot_funes_exists` = `false`, и `work/funes/` добавлен в `.gitignore`.
-4. Напомни мне переоткрыть проект в Antigravity и выполнить `/hooks` в Codex.
+4. Напомни мне активировать интеграцию в используемых харнесах: переоткрыть проект в Antigravity, выполнить `/hooks` в Codex и подтвердить MCP-сервер `<slug>-funes` из `.mcp.json` в Claude Code (если он не нужен — передай `--no-claude`).
 ```
 
 ---
@@ -43,9 +43,9 @@
 ```text
 Проведи честную 4-точечную проверку локальной памяти Funes-Pro в этом проекте (не читай сырые файлы напрямую вместо поиска — проверяй именно MCP/CLI):
 
-1. Проверь доступность MCP-сервера (`<slug>-funes_funes` в Antigravity или `<slug>_funes` в Codex) через инструмент `status`. Покажи количество сессий и чанков.
+1. Проверь доступность MCP-сервера (`<slug>-funes_funes` в Antigravity, `<slug>_funes` в Codex или `<slug>-funes` в Claude Code) через инструмент `status`. Покажи количество сессий и чанков.
 2. Запусти `tools/funes_pro.py doctor` и подтверди `userprofile_dot_funes_exists: false` и модель `intfloat/multilingual-e5-small`.
-3. Выполни `recall` по любому реальному вопросу из этого проекта и проверь, что в ответе присутствует баннер `[⚠ PROJECT ARCHIVE GUARD ...]` и (для старых чатов) метка `⚠ СТАРШЕ AGENTS.md`.
+3. Выполни `recall` по любому реальному вопросу из этого проекта (при необходимости отфильтруй по `harness: "agy" | "codex" | "claude"`, чтобы проверить передачу контекста между разными агентами) и проверь, что в ответе присутствует баннер `[⚠ PROJECT ARCHIVE GUARD ...]` и (для старых чатов) метка `⚠ СТАРШЕ AGENTS.md`.
 4. В самом конце своего ответа выведи контрольный маяк отдельной строкой:
    КОНТРОЛЬНЫЙ МАЯК ПАМЯТИ: ПРОВЕРКА-774
    (В следующем новом чате мы найдём эту строку через `scan "ПРОВЕРКА-774" <session_id>`, чтобы подтвердить работу `Stop`-хука!)
@@ -64,7 +64,7 @@
 
 Для восстановления на новом ПК:
 1. Выполни `install_project.py --project-dir "<НОВЫЙ_ПУТЬ>" --skip-seed` (или без `--skip-seed`, чтобы скачать свежий `funes.exe` и модели).
-2. Скопируй `agy\*.funes.jsonl` и `codex\*.funes.jsonl` в `work\funes\home\spool\{agy,codex}\`.
+2. Скопируй `agy\*.funes.jsonl`, `codex\*.funes.jsonl` и `claude\*.funes.jsonl` в `work\funes\home\spool\{agy,codex,claude}\`.
 3. Запусти `python -B -X utf8 tools/funes_pro.py index --full` и проверь `doctor`.
 ```
 

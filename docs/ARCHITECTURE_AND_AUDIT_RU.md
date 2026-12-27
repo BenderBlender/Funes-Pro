@@ -7,20 +7,22 @@
 ## 1. Схема потоков данных
 
 ```text
-  [Antigravity] (Stop hook)                   [Codex CLI 0.180+] (Stop hook)
-        │ stdout: {"decision":"stop"}               │ stdout: {}
-        ▼                                           ▼
-  tools/funes_pro_hook.py --harness agy|codex   (выход < 200 мс, без залипания pipes)
+  [Antigravity] (Stop)       [Codex CLI 0.180+] (Stop)    [Claude Code 2.1.139+] (Stop / SubagentStop)
+   stdout: {"decision":"stop"}   stdout: {}                   stdout: <empty> (exit 0)
+        │                           │                              │
+        └───────────────────────────┴──────────────────────────────┘
+                                    ▼
+  tools/funes_pro_hook.py --harness agy|codex|claude   (выход < 200 мс, без залипания pipes)
         │ detached Popen (DEVNULL, close_fds, DETACHED_PROCESS|CREATE_NEW_PROCESS_GROUP|CREATE_NO_WINDOW)
         ▼
   Фильтр рабочей папки (is_allowed_workspace_path)
   └─ ТОЛЬКО project_root (+ явно заданные extra_roots), проверка точной границы пути
         │ атомарная запись (.tmp.<pid>.<hex>, НЕ .jsonl!)
         ▼
-  work/funes/home/spool/{agy,codex}/*.funes.jsonl
+  work/funes/home/spool/{agy,codex,claude}/*.funes.jsonl
         │ OS file lock (msvcrt.locking / fcntl.flock -> state/index.lock)
         ▼
-  funes(.exe) index --harness <agy|codex>   (без --yes: бюджет 60 с, timeout=1800 с)
+  funes(.exe) index --harness <agy|codex|claude>   (без --yes: бюджет 60 с, timeout=1800 с)
         │ (BM25 + все строки сразу; векторы Tier::Text дозаполняются в фоне на CPU)
         ▼
   work/funes/home/memory/chunks.lance/  (intfloat/multilingual-e5-small)
@@ -29,7 +31,7 @@
   tools/funes_pro_mcp.py  (Job Object KILL_ON_JOB_CLOSE, binary LF UTF-8, stderr -> mcp_proxy.log)
         │ подмена instructions + префикс описания + баннер свежести + ⚠ СТАРШЕ <rules_file>
         ▼
-  Antigravity (<slug>-funes_funes)  ·  Codex (<slug>_funes)  ·  CLI (tools/funes_pro.py)
+  Antigravity (<slug>-funes_funes) · Codex (<slug>_funes) · Claude Code (<slug>-funes) · CLI
 ```
 
 ---
@@ -38,7 +40,7 @@
 
 | № | Проблема в базовом подходе | Как решено в `Funes-Pro` |
 |---|---|---|
-| **1** | **Несовместимые JSON-ответы `Stop`-хука:** Antigravity ожидает `decision`, а Codex CLI `0.180+` (`BlockDecisionWire`) принимает только `"block"` или `null` — `"stop"` ломает хук Codex. | Разделено по `--harness`: для `agy` → `{"decision":"stop"}`, для `codex` → `{}`. |
+| **1** | **Несовместимые JSON-ответы `Stop`-хука:** Antigravity ожидает `decision`, Codex CLI `0.180+` (`BlockDecisionWire`) принимает только `"block"` или `null` (`"stop"` ломает хук Codex), а Claude Code ждёт пустой `stdout` с `exit 0`. | Разделено по `--harness`: для `agy` → `{"decision":"stop"}`, для `codex` → `{}`, для `claude` → пустой `stdout` (`exit 0`). |
 | **2** | **Дублирование `SKILL.md`:** если положить скилл и в `.agents/skills/`, и внутрь `.agents/plugins/<name>/skills/`, Antigravity дедуплицирует по пути и показывает два одинаковых скилла. | Единственный `SKILL.md` создаётся в `.agents/skills/<slug>-funes/SKILL.md`; внутри плагина папки `skills/` нет. |
 | **3** | **Утечки глобального окружения и зависания хуков:** глобальный `HF_HOME`/`TEMP` на системных дисках, создание `~/.funes/install-id`, искажение кириллицы в PowerShell 5.1 и зависание синхронного хука на унаследованных `stdout`/`stderr`. | `build_funes_env()` принудительно задаёт `FUNES_HOME`, `HF_HOME`, `HF_HUB_CACHE`, `HUGGINGFACE_HUB_CACHE`, `TEMP`/`TMP`/`TMPDIR`, `DO_NOT_TRACK=1`, `FUNES_NO_TELEMETRY=1`, `HF_HUB_DISABLE_IMPLICIT_TOKEN=1` (+ `HF_HUB_OFFLINE=1` после прогрева) и вырезает `HF_TOKEN`/`HUGGING_FACE_HUB_TOKEN`/`HUGGINGFACE_TOKEN`. Воркер полностью отсоединяется (`DEVNULL`, `close_fds=True`, `CREATE_NO_WINDOW`). |
 | **4** | **URL-кодированные пути Antigravity 2.0:** `conversation_summaries.db` хранит `workspace_uris` в виде `file:///m%3A/Projects/App` — наивный поиск подстроки находит `0` сессий. | Строго read-only (`?mode=ro`) чтение SQLite, JSON-парсинг `workspace_uris`, `unquote()`, нормализация слешей/регистра и проверка точной границы пути (`norm == root or norm.startswith(root + "/")`). |

@@ -1,6 +1,6 @@
 # Funes-Pro
 
-Усиленная проектно-локальная обёртка над [`huggingface/funes`](https://github.com/huggingface/funes) для **Antigravity** и **Codex CLI (0.180+)**.
+Усиленная проектно-локальная обёртка над [`huggingface/funes`](https://github.com/huggingface/funes) для одновременной работы в **Antigravity**, **Codex CLI (0.180+)** и **Claude Code (2.1.139+)**.
 
 Позволяет дать каждому локальному проекту **собственную изолированную память прошлых чатов** (RU + EN, офлайн на CPU, без GPU/VRAM и облака), не трогая глобальные настройки IDE (`~/.gemini/config/`, `~/.codex/`, `~/.funes`).
 
@@ -29,13 +29,37 @@
    - locked_embedding_model = intfloat/multilingual-e5-small
    - userprofile_dot_funes_exists = false
    - work/funes/ присутствует в .gitignore.
-4. Напомни мне переоткрыть проект в Antigravity (проверить MCP Servers) и выполнить /hooks в Codex.
+4. Напомни мне активировать интеграцию в тех харнесах, которыми я пользуюсь: переоткрыть проект в Antigravity (MCP Servers), выполнить /hooks в Codex, одобрить MCP-сервер `<slug>-funes` из `.mcp.json` в Claude Code.
 ```
 
 **Короткие пояснения:**
 - **Два режима хранения движка (`--shared-engine` vs автономный):** с флагом `--shared-engine` бинарник `funes.exe` (~246 МБ) и офлайн-модели (~2,08 ГБ) переиспользуются **только для чтения** из одной папки (экономия ~2,3 ГБ на каждом следующем проекте), а база чатов `work/funes/home/`, спулы и логи у каждого проекта остаются полностью отдельными — проекты между собой не смешиваются. Для самого первого проекта на ПК (или если нужна полностью автономная копия) просто уберите флаг `--shared-engine`.
-- **Два шага после установки:** (1) переоткройте проект в **Antigravity** и убедитесь, что в `MCP Servers` включён `<slug>-funes_funes`; (2) внутри проекта в **Codex** один раз выполните команду `/hooks`, чтобы одобрить автоиндексацию `.codex/hooks.json`.
-- **Приватность и GitHub:** папка `work/funes/` автоматически добавляется в `.gitignore`, поэтому сырые чаты никогда не попадут в публичный репозиторий. Для бэкапа и переноса на другой ПК используйте `python -B -X utf8 tools/funes_pro.py export <папка>` (остальные готовые промты — честная 4-точечная проверка с контрольным маяком, приватный бэкап и глобальный режим — лежат в [`PROMPTS_RU.md`](PROMPTS_RU.md)).
+- **Активация после установки:** (1) переоткройте проект в **Antigravity** (`MCP Servers` → `<slug>-funes_funes`); (2) в **Codex** один раз выполните `/hooks` внутри проекта; (3) в **Claude Code** подтвердите проектный MCP-сервер `<slug>-funes` из `.mcp.json` (если Claude Code не нужен, добавьте флаг `--no-claude`).
+- **Приватность и GitHub:** `work/funes/` и `.claude/settings.local.json` автоматически добавляются в `.gitignore`, поэтому сырые чаты никогда не попадут в публичный репозиторий. Для бэкапа и переноса на другой ПК используйте `python -B -X utf8 tools/funes_pro.py export <папка>` (остальные готовые промты — честная 4-точечная проверка с контрольным маяком, приватный бэкап и глобальный режим — лежат в [`PROMPTS_RU.md`](PROMPTS_RU.md)).
+
+---
+
+## Одновременная работа нескольких харнесов в одном проекте (Antigravity + Codex + Claude Code)
+
+`install_project.py` **за один запуск** подключает проект сразу ко всем трём харнесам — вы можете переключаться между ними или держать открытыми 2–3 окна параллельно. **База памяти у них общая** (`work/funes/home/memory/chunks.lance/`): разбор бага в Antigravity сразу виден в Codex и Claude Code, и наоборот.
+
+| Харнес | Что создаёт / обновляет установщик | Имя MCP-сервера | Одноразовая активация |
+|---|---|---|---|
+| **Antigravity** | `.agents/plugins/<slug>-funes/`, `.agents/plugins.json`, `.agents/skills/<slug>-funes/SKILL.md` | `<slug>-funes_funes` | Переоткрыть папку проекта, проверить `MCP Servers` |
+| **Codex CLI (0.180+)** | `.codex/config.toml`, `.codex/hooks.json` | `<slug>_funes` | Выполнить `/hooks` один раз внутри проекта |
+| **Claude Code (2.1.139+)** | `.mcp.json`, `.claude/settings.local.json` (`Stop` + `SubagentStop`), `.claude/rules/<slug>-funes.md` | `<slug>-funes` | Подтвердить проектный MCP-сервер при первом запуске |
+
+> **Совет для Claude Code:** чтобы все три харнеса подчинялись одному актуальному файлу правил, добавьте строку `@AGENTS.md` в `CLAUDE.md` вашего проекта. Если Claude Code не используется, передайте установщику флаг `--no-claude`.
+
+### Почему параллельная работа безопасна
+1. **Раздельные входные очереди:** каждый харнес пишет только в свой спул (`work/funes/home/spool/agy/`, `spool/codex/`, `spool/claude/`) через атомарную замену временного файла (не `.jsonl`).
+2. **Сериализация записи без блокировки чтения:** фоновые `Stop`-хуки берут межпроцессный замок `work/funes/state/index.lock` (`msvcrt`/`fcntl`); если два агента завершились в одну секунду, второй не падает — его ходы подхватятся на следующем ходу. Чтение через MCP (`recall` / `get` / `scan`) не блокируется записью.
+3. **Совместимые протоколы хуков:** `funes_pro_hook.py` возвращает `{"decision":"stop"}` для `agy`, `{}` для `codex` и пустой `stdout` (exit `0`) для `claude`.
+
+### Как передавать контекст между харнесами
+- Сквозной поиск по всем агентам сразу: просто `recall("ваш запрос")` (без фильтра `harness`).
+- Найти, что делал конкретный агент: передайте `harness: "agy"`, `harness: "codex"` или `harness: "claude"` (в CLI: `--harness agy|codex|claude`).
+- **Важно:** **не** запускайте глобальные команды `funes add agy` / `funes add codex` / `funes add claude` для этого же проекта — иначе глобальный плагин начнёт писать в `~/.funes` параллельно с проектной базой `work/funes/`.
 
 ---
 
@@ -74,7 +98,8 @@ python -B -X utf8 install_project.py `
 ### 3. Активация в IDE
 1. Переоткройте папку проекта в **Antigravity** — в списке `MCP Servers` появится `<slug>-funes_funes`.
 2. В **Codex** один раз выполните `/hooks` внутри проекта и подтвердите доверие к `.codex/hooks.json`.
-3. *(По желанию)* Добавьте ссылку на `.agents/skills/<slug>-funes/SKILL.md` в первые 24 КБ вашего `AGENTS.md`.
+3. В **Claude Code** подтвердите проектный MCP-сервер `<slug>-funes` из `.mcp.json` (если не нужен — ставьте с `--no-claude`).
+4. *(По желанию)* Добавьте ссылку на `.agents/skills/<slug>-funes/SKILL.md` в первые 24 КБ вашего `AGENTS.md`, а в `CLAUDE.md` — строку `@AGENTS.md`.
 
 ---
 
@@ -84,7 +109,7 @@ python -B -X utf8 install_project.py `
 - `search_project_memory.bat` *(на Windows)* — быстрый ручной поиск по памяти
 - `.agents/skills/<slug>-funes/SKILL.md` — **ровно одна** копия скилла (без дубля внутри плагина)
 - `.agents/plugins/<slug>-funes/{plugin.json,mcp_config.json,hooks.json,rules/AGENTS.md}`
-- Бережное (неразрушающее) слияние в `.agents/plugins.json`, `.codex/config.toml`, `.codex/hooks.json`, `.gitignore` (`work/funes/` добавляется автоматически)
+- Бережное (неразрушающее) слияние в `.agents/plugins.json`, `.codex/config.toml`, `.codex/hooks.json`, `.mcp.json`, `.claude/settings.local.json` (`Stop` + `SubagentStop`), `.claude/rules/<slug>-funes.md` и `.gitignore` (`work/funes/` и `.claude/settings.local.json` добавляются автоматически)
 
 Глобальные конфиги пользователя и `~/.funes` **не изменяются**.
 
@@ -141,7 +166,7 @@ python -B -X utf8 uninstall_project.py --project-dir "D:\Projects\MyProject" --p
 
 ## English Quickstart
 
-`Funes-Pro` wraps [`huggingface/funes`](https://github.com/huggingface/funes) into a hardened, zero-dependency Python 3.10+ project-local memory layer for Antigravity and Codex CLI 0.180+ (isolated `FUNES_HOME`/`HF_HOME`/`TEMP`, offline CPU multilingual embeddings, guarded MCP proxy with live `AGENTS.md` freshness tags, compatible `Stop` hooks, non-destructive installer/uninstaller, and `--shared-engine` model reuse).
+`Funes-Pro` wraps [`huggingface/funes`](https://github.com/huggingface/funes) into a hardened, zero-dependency Python 3.10+ project-local memory layer shared simultaneously across **Antigravity**, **Codex CLI (0.180+)**, and **Claude Code (2.1.139+)** — isolated `FUNES_HOME`/`HF_HOME`/`TEMP`, offline CPU multilingual embeddings, separate `spool/{agy,codex,claude}/` queues with OS write lock, guarded MCP proxy with live `AGENTS.md` freshness tags, harness-specific `Stop` hooks, non-destructive installer/uninstaller (`--no-claude` to opt out), and `--shared-engine` model reuse.
 
 ```powershell
 git clone https://github.com/BenderBlender/Funes-Pro.git
@@ -150,6 +175,6 @@ python -B -X utf8 install_project.py --project-dir "D:\Projects\OtherApp" --shar
 python -B -X utf8 -m unittest discover -s tests -v
 ```
 
-> **Agent install prompt:** paste the prompt from **"Установка через ИИ-агента"** above (or [`PROMPTS_RU.md`](PROMPTS_RU.md)) into Antigravity/Codex, replacing `<ПУТЬ_К_FUNES_PRO>`, `<ПУТЬ_К_ПРОЕКТУ>`, and optional `<ПУТЬ_К_ДВИЖКУ_ДОНОРУ>` (`--shared-engine` reuses the ~2.3 GB binary + models read-only while keeping each project's index strictly separate under `work/funes/home/`). Then reopen the project in Antigravity and run `/hooks` once in Codex.
+> **Agent install prompt:** paste the prompt from **"Установка через ИИ-агента"** above (or [`PROMPTS_RU.md`](PROMPTS_RU.md)) into Antigravity/Codex/Claude Code, replacing `<ПУТЬ_К_FUNES_PRO>`, `<ПУТЬ_К_ПРОЕКТУ>`, and optional `<ПУТЬ_К_ДВИЖКУ_ДОНОРУ>` (`--shared-engine` reuses the ~2.3 GB binary + models read-only while keeping each project's index strictly separate under `work/funes/home/`). Then reopen the project in Antigravity, run `/hooks` once in Codex, and approve `<slug>-funes` in Claude Code (`.mcp.json`). Do not run global `funes add` for the same project.
 
 Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)). The `funes` binary is **not** bundled in this repository and is downloaded & SHA-256 verified from the official Hugging Face bucket during installation.

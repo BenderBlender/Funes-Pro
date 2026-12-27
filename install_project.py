@@ -343,36 +343,145 @@ def upsert_plugins_json(plugins_json_path: Path) -> None:
     )
 
 
-def ensure_gitignore_entry(gitignore_path: Path) -> None:
-    markers = {"work/funes/", "work/funes", "/work/funes/", "/work/funes", "work/", "work", "/work/", "/work"}
+def upsert_claude_mcp_json(
+    mcp_json_path: Path, server_name: str, python_exe: str, mcp_script: Path
+) -> None:
+    mcp_json_path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict = {}
+    if mcp_json_path.is_file():
+        loaded = json.loads(mcp_json_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict):
+        servers = {}
+        data["mcpServers"] = servers
+    servers[server_name] = {
+        "type": "stdio",
+        "command": Path(python_exe).as_posix(),
+        "args": ["-B", "-X", "utf8", mcp_script.as_posix()],
+    }
+    mcp_json_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def _is_funes_pro_claude_hook(entry: object) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    hooks = entry.get("hooks")
+    if not isinstance(hooks, list):
+        return False
+    for h in hooks:
+        if not isinstance(h, dict):
+            continue
+        cmd = str(h.get("command") or "")
+        args = h.get("args")
+        args_str = " ".join(str(x) for x in args) if isinstance(args, list) else ""
+        if "funes_pro_hook.py" in cmd or "funes_pro_hook.py" in args_str:
+            return True
+    return False
+
+
+def _build_claude_hook_obj(
+    python_exe: str, hook_script: Path, status_message: str
+) -> dict:
+    if os.name == "nt":
+        return {
+            "type": "command",
+            "command": python_exe,
+            "args": ["-B", "-X", "utf8", str(hook_script), "--harness", "claude"],
+            "timeout": 15,
+            "statusMessage": status_message,
+        }
+    return {
+        "type": "command",
+        "command": f'{Path(python_exe).as_posix()} -B -X utf8 "{hook_script.as_posix()}" --harness claude',
+        "timeout": 15,
+        "statusMessage": status_message,
+    }
+
+
+def upsert_claude_settings_local_json(
+    settings_path: Path, python_exe: str, hook_script: Path, project_name: str
+) -> None:
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    data: dict = {}
+    if settings_path.is_file():
+        loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            data = loaded
+    hooks_map = data.get("hooks")
+    if not isinstance(hooks_map, dict):
+        hooks_map = {}
+        data["hooks"] = hooks_map
+    for event_name, msg in (
+        ("Stop", f"Indexing turn into {project_name} Funes-Pro memory"),
+        ("SubagentStop", f"Indexing sub-agent turns into {project_name} Funes-Pro memory"),
+    ):
+        existing = hooks_map.get(event_name)
+        if not isinstance(existing, list):
+            existing = []
+        filtered = [e for e in existing if not _is_funes_pro_claude_hook(e)]
+        filtered.append({"hooks": [_build_claude_hook_obj(python_exe, hook_script, msg)]})
+        hooks_map[event_name] = filtered
+    settings_path.write_text(
+        json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
+    )
+
+
+def ensure_gitignore_entry(gitignore_path: Path, include_claude: bool = True) -> None:
+    work_markers = {"work/funes/", "work/funes", "/work/funes/", "/work/funes", "work/", "work", "/work/", "/work"}
+    claude_markers = {
+        ".claude/settings.local.json",
+        "/.claude/settings.local.json",
+        ".claude/",
+        ".claude",
+        "/.claude/",
+        "/.claude",
+    }
     if gitignore_path.is_file():
-        lines = gitignore_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        if any(line.strip() in markers for line in lines):
-            return
-        prefix = "\n" if lines and lines[-1].strip() != "" else ""
         content = gitignore_path.read_text(encoding="utf-8", errors="replace")
-        if content and not content.endswith("\n"):
-            content += "\n"
-        content += f"{prefix}# Funes-Pro project-local memory (raw chats stay local)\nwork/funes/\n"
-        gitignore_path.write_text(content, encoding="utf-8", newline="\n")
+        lines = [line.strip() for line in content.splitlines()]
     else:
-        gitignore_path.write_text(
-            "# Funes-Pro project-local memory (raw chats stay local)\nwork/funes/\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        content = ""
+        lines = []
+
+    to_add: list[str] = []
+    if not any(line in work_markers for line in lines):
+        to_add.append("work/funes/")
+    if include_claude and not any(line in claude_markers for line in lines):
+        to_add.append(".claude/settings.local.json")
+    if not to_add:
+        return
+
+    if content and not content.endswith("\n"):
+        content += "\n"
+    if lines and lines[-1] != "":
+        content += "\n"
+    content += "# Funes-Pro project-local memory (raw chats stay local)\n"
+    content += "\n".join(to_add) + "\n"
+    gitignore_path.write_text(content, encoding="utf-8", newline="\n")
 
 
-def write_skill_md(skill_path: Path, cfg: fp.FunesConfig) -> None:
+def write_skill_md(skill_path: Path, cfg: fp.FunesConfig, include_claude: bool = True) -> None:
     skill_path.parent.mkdir(parents=True, exist_ok=True)
     server_codex = f"{fp.slug_to_toml_key(cfg.slug)}_funes"
     server_agy = f"{cfg.slug}-funes_funes"
+    server_claude = f"{cfg.slug}-funes"
     hint_line = f" and {cfg.extra_rules_hint.strip()}" if cfg.extra_rules_hint.strip() else ""
     py_exe = cfg.python_exe
     cli_path = cfg.project_root / "tools" / "funes_pro.py"
+    servers_line = (
+        f"- Antigravity: `{server_agy}` · Codex: `{server_codex}` · Claude Code: `{server_claude}`"
+        if include_claude
+        else f"- Antigravity: `{server_agy}` · Codex: `{server_codex}`"
+    )
+    harness_list = "Antigravity + Codex + Claude Code" if include_claude else "Antigravity + Codex"
+    harness_filter = '"codex"`, `"agy"`, or `"claude"' if include_claude else '"codex"` or `"agy"'
     text = f"""---
 name: {cfg.slug}-funes
-description: Project-local historical session memory for {cfg.project_name} (Antigravity + Codex, offline CPU). Use ONLY to recall past debugging history, rationale, dead ends, or work done in another chat/harness — NEVER for active project defaults or rules (which live strictly in {cfg.rules_file}{hint_line}).
+description: Project-local historical session memory for {cfg.project_name} ({harness_list}, offline CPU). Use ONLY to recall past debugging history, rationale, dead ends, or work done in another chat/harness — NEVER for active project defaults or rules (which live strictly in {cfg.rules_file}{hint_line}).
 ---
 
 # `{cfg.slug}-funes` — Project-Local Memory (`{cfg.project_name}` Only)
@@ -385,12 +494,12 @@ description: Project-local historical session memory for {cfg.project_name} (Ant
 ## How to Query
 
 ### Via MCP (preferred when connected)
-- Antigravity server: `{server_agy}` · Codex server: `{server_codex}`
+{servers_line}
 - Tools: `recall`, `get`, `sessions`, `scan`, `sketch`, `status`
 - Tips:
   - For past conclusions/decisions: pass `role: "assistant"`, `block_type: "text"`.
   - Use `oneline: true` first to save context, then drill into a hit with `get(session_id, from, to)`.
-  - Filter by harness when handing off between agents: `harness: "codex"` or `harness: "agy"`.
+  - Filter by harness when handing off between agents: `harness: {harness_filter}`.
 
 ### Via CLI Fallback (offline CPU)
 ```powershell
@@ -504,8 +613,14 @@ def install_project(args: argparse.Namespace) -> int:
         newline="\n",
     )
 
+    include_claude = not args.no_claude
+
     # 2. Single SKILL.md (never duplicated inside plugin dir)
-    write_skill_md(project_root / ".agents" / "skills" / f"{slug}-funes" / "SKILL.md", cfg)
+    write_skill_md(
+        project_root / ".agents" / "skills" / f"{slug}-funes" / "SKILL.md",
+        cfg,
+        include_claude=include_claude,
+    )
 
     # 3. Antigravity project plugin
     plugin_dir = project_root / ".agents" / "plugins" / f"{slug}-funes"
@@ -571,11 +686,28 @@ def install_project(args: argparse.Namespace) -> int:
         newline="\n",
     )
 
-    # 4. Non-destructive merges
+    # 4. Non-destructive merges (Antigravity, Codex, and optional Claude Code)
     upsert_plugins_json(project_root / ".agents" / "plugins.json")
     upsert_codex_config_toml(project_root / ".codex" / "config.toml", toml_key, python_exe, mcp_script, project_root)
     upsert_codex_hooks_json(project_root / ".codex" / "hooks.json", python_exe, hook_script, project_name)
-    ensure_gitignore_entry(project_root / ".gitignore")
+    if include_claude:
+        upsert_claude_mcp_json(project_root / ".mcp.json", f"{slug}-funes", python_exe, mcp_script)
+        upsert_claude_settings_local_json(
+            project_root / ".claude" / "settings.local.json", python_exe, hook_script, project_name
+        )
+        claude_rules_dir = project_root / ".claude" / "rules"
+        claude_rules_dir.mkdir(parents=True, exist_ok=True)
+        (claude_rules_dir / f"{slug}-funes.md").write_text(
+            f"# `{slug}-funes` Project-Local Memory Rule\n\n"
+            f"This project uses Funes-Pro (`{cfg.funes_dir}`, shared across Antigravity, Codex, and Claude Code, offline CPU).\n\n"
+            f"- **Authoritative rules and active defaults** live exclusively in `{cfg.rules_file}`{hint}.\n"
+            f"- **Use MCP server `{slug}-funes` (`recall` / `get`, or CLI `tools/funes_pro.py`) ONLY** for past debugging history, rationale, dead ends, and cross-harness continuity.\n"
+            f"- Never override current `{cfg.rules_file}` rules based on older hits marked `⚠ СТАРШЕ {cfg.rules_file}`.\n"
+            "- Never touch global IDE configs or `~/.funes`.\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+    ensure_gitignore_entry(project_root / ".gitignore", include_claude=include_claude)
 
     # 5. Windows launcher
     if os.name == "nt":
@@ -600,9 +732,12 @@ def install_project(args: argparse.Namespace) -> int:
             print(f"ERROR: doctor reported issues (exit code {rc})", file=sys.stderr)
             return rc
 
+    mcp_summary = f"agy={slug}-funes_funes | codex={toml_key}"
+    if include_claude:
+        mcp_summary += f" | claude={slug}-funes"
     print("\n=== Funes-Pro installed successfully ===")
     print(f"Project:       {project_name} ({project_root})")
-    print(f"Slug / MCP:    agy={slug}-funes_funes | codex={toml_key}")
+    print(f"Slug / MCP:    {mcp_summary}")
     print(f"Engine bin:    {engine_bin}")
     print(f"Models cache:  {models_dir} (shared={cfg.is_shared_engine})")
     print(f"Index dir:     {cfg.funes_home}")
@@ -610,7 +745,11 @@ def install_project(args: argparse.Namespace) -> int:
     print("Next steps:")
     print("  1. Reopen the project in Antigravity (check MCP Servers list).")
     print("  2. In Codex, run `/hooks` once inside this project to approve `.codex/hooks.json`.")
-    print(f"  3. Optional: add a 1-line link to `.agents/skills/{slug}-funes/SKILL.md` in the top 24 KB of `{cfg.rules_file}`.")
+    if include_claude:
+        print(f"  3. In Claude Code, approve project MCP server `{slug}-funes` from `.mcp.json` (and optionally add `@{cfg.rules_file}` to `CLAUDE.md`).")
+        print(f"  4. Optional: add a 1-line link to `.agents/skills/{slug}-funes/SKILL.md` in the top 24 KB of `{cfg.rules_file}`.")
+    else:
+        print(f"  3. Optional: add a 1-line link to `.agents/skills/{slug}-funes/SKILL.md` in the top 24 KB of `{cfg.rules_file}`.")
     return 0
 
 
@@ -628,6 +767,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--python-exe", help="Python 3.10+ executable path (default: current interpreter)")
     p.add_argument("--english", action="store_true", help="Use English-only BAAI/bge-small-en-v1.5 instead of multilingual")
     p.add_argument("--funes-version", default="latest", help="Release tag to download (default: latest, e.g. 1.15.0)")
+    p.add_argument("--no-claude", action="store_true", help="Skip Claude Code integration (.mcp.json / .claude/)")
     p.add_argument("--skip-seed", action="store_true", help="Write files/configs without downloading/seeding")
     p.add_argument("--full-seed", action="store_true", help="Embed all existing chunks to completion (--yes)")
     p.add_argument("--seed-passes", type=int, default=3, help="Budgeted 60s passes per harness during seed")
