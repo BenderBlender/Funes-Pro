@@ -1,0 +1,16 @@
+# Funes-Pro local runtime data, binaries, and model caches (never commit)
+_shared_engine/
+work/
+cache/
+_tmp/
+__pycache__/
+*.py[cod]
+*.exe
+*.dll
+*.so
+*.dylib
+*.safetensors
+*.onnx
+*.lance/
+*.log
+.env

@@ -1,0 +1,26 @@
+Funes-Pro
+Copyright 2026 Funes-Pro Contributors
+
+This project packages, hardens, and wraps the upstream Hugging Face Funes
+toolchain for isolated, project-local multi-agent memory (Antigravity + Codex).
+
+It builds upon and redistributes the Apache-2.0 license terms of:
+- huggingface/funes (https://github.com/huggingface/funes)
+  Prebuilt CLI binary downloaded directly by install_project.py from the
+  official Hugging Face release bucket (not bundled in this repository).
+- huggingface/funes-integrations (https://github.com/huggingface/funes-integrations)
+  Session conversion concepts and harness hook/MCP integration patterns.
+
+Key modifications and additions in Funes-Pro:
+- Pure-stdlib Python 3.10+ project-local runtime (`funes_pro/runtime.py`) with
+  strict environment isolation (HF_HOME, FUNES_HOME, TEMP/TMP, HF_HUB_OFFLINE,
+  telemetry suppression, and token stripping).
+- Cross-harness `Stop` hook (`funes_pro/hook.py`) handling incompatible stdout
+  JSON schemas between Antigravity and Codex CLI 0.180+ with detached workers.
+- Guarded stdio MCP proxy (`funes_pro/mcp_proxy.py`) with Windows Job Object
+  cleanup, stderr drain thread, dynamic instructions override, and live
+  rules-file freshness tagging.
+- Shared-engine mode (`--shared-engine`) to reuse a single local binary and
+  multilingual model cache across multiple isolated project indexes.
+- Non-destructive, idempotent installer (`install_project.py`), uninstaller
+  (`uninstall_project.py`), and offline test suite (`tests/test_funes_pro.py`).
