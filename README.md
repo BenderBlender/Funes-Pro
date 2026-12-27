@@ -9,7 +9,37 @@
 
 ---
 
-## Быстрый старт (Windows / Python 3.10+)
+## Установка через ИИ-агента (готовый промт)
+
+Самый простой способ — открыть нужный проект в **Antigravity** или **Codex** и вставить этот промт:
+
+```text
+Установи проектно-локальную память Funes-Pro в текущий проект.
+Репозиторий установщика: <ПУТЬ_К_FUNES_PRO> (например, D:\Tools\Funes-Pro; если нет локально — склонируй https://github.com/BenderBlender/Funes-Pro.git).
+
+Требования:
+1. Не трогай глобальные конфиги (~/.gemini/config/, ~/.codex/, ~/.funes), системный кэш Hugging Face и не меняй ничего внутри проекта-донора движка.
+2. Запусти установку с общим движком (экономия ~2,3 ГБ, отдельный индекс проекта):
+   python -B -X utf8 "<ПУТЬ_К_FUNES_PRO>\install_project.py" --project-dir "<ПУТЬ_К_ПРОЕКТУ>" --shared-engine "<ПУТЬ_К_ДВИЖКУ_ДОНОРУ>" --rules-file "AGENTS.md"
+   (Пример донора: D:\Projects\ProjectA\work\funes или общая папка D:\FunesSharedEngine. Для самого первого проекта на ПК или полностью отдельной копии убери флаг --shared-engine.)
+3. Проверь через `tools/funes_pro.py doctor`, что:
+   - exit code = 0
+   - shared_engine = true (при использовании --shared-engine)
+   - chunks_lance_exists = true (индекс внутри work/funes/home/ нового проекта)
+   - locked_embedding_model = intfloat/multilingual-e5-small
+   - userprofile_dot_funes_exists = false
+   - work/funes/ присутствует в .gitignore.
+4. Напомни мне переоткрыть проект в Antigravity (проверить MCP Servers) и выполнить /hooks в Codex.
+```
+
+**Короткие пояснения:**
+- **Два режима хранения движка (`--shared-engine` vs автономный):** с флагом `--shared-engine` бинарник `funes.exe` (~246 МБ) и офлайн-модели (~2,08 ГБ) переиспользуются **только для чтения** из одной папки (экономия ~2,3 ГБ на каждом следующем проекте), а база чатов `work/funes/home/`, спулы и логи у каждого проекта остаются полностью отдельными — проекты между собой не смешиваются. Для самого первого проекта на ПК (или если нужна полностью автономная копия) просто уберите флаг `--shared-engine`.
+- **Два шага после установки:** (1) переоткройте проект в **Antigravity** и убедитесь, что в `MCP Servers` включён `<slug>-funes_funes`; (2) внутри проекта в **Codex** один раз выполните команду `/hooks`, чтобы одобрить автоиндексацию `.codex/hooks.json`.
+- **Приватность и GitHub:** папка `work/funes/` автоматически добавляется в `.gitignore`, поэтому сырые чаты никогда не попадут в публичный репозиторий. Для бэкапа и переноса на другой ПК используйте `python -B -X utf8 tools/funes_pro.py export <папка>` (остальные готовые промты — честная 4-точечная проверка с контрольным маяком, приватный бэкап и глобальный режим — лежат в [`PROMPTS_RU.md`](PROMPTS_RU.md)).
+
+---
+
+## Быстрый старт вручную (Windows / Python 3.10+)
 
 ### 1. Склонируйте `Funes-Pro`
 ```powershell
@@ -119,5 +149,7 @@ python -B -X utf8 install_project.py --project-dir "D:\Projects\MyApp"
 python -B -X utf8 install_project.py --project-dir "D:\Projects\OtherApp" --shared-engine "D:\FunesSharedEngine"
 python -B -X utf8 -m unittest discover -s tests -v
 ```
+
+> **Agent install prompt:** paste the prompt from **"Установка через ИИ-агента"** above (or [`PROMPTS_RU.md`](PROMPTS_RU.md)) into Antigravity/Codex, replacing `<ПУТЬ_К_FUNES_PRO>`, `<ПУТЬ_К_ПРОЕКТУ>`, and optional `<ПУТЬ_К_ДВИЖКУ_ДОНОРУ>` (`--shared-engine` reuses the ~2.3 GB binary + models read-only while keeping each project's index strictly separate under `work/funes/home/`). Then reopen the project in Antigravity and run `/hooks` once in Codex.
 
 Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE)). The `funes` binary is **not** bundled in this repository and is downloaded & SHA-256 verified from the official Hugging Face bucket during installation.
