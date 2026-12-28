@@ -18,7 +18,7 @@ if not "%~1"=="" (
     exit /b %RC%
 )
 
-echo === Funes-Pro: установка локальной памяти в проект ===
+echo === Funes-Pro: автономная установка памяти строго в проект ===
 set /p "PROJ=Путь к папке проекта (можно перетащить сюда): "
 if not defined PROJ exit /b 0
 set "PROJ=!PROJ:"=!"
@@ -30,13 +30,7 @@ set "TMP=!PROJ!\work\funes\tmp"
 set "TMPDIR=!PROJ!\work\funes\tmp"
 if not exist "!TEMP!" mkdir "!TEMP!"
 
-set /p "SHARED=Общая папка движка (--shared-engine, Enter = отдельная установка): "
-if defined SHARED (
-    set "SHARED=!SHARED:"=!"
-    "%PYEXE%" -B -X utf8 "%INSTALLER%" --project-dir "!PROJ!" --shared-engine "!SHARED!"
-) else (
-    "%PYEXE%" -B -X utf8 "%INSTALLER%" --project-dir "!PROJ!"
-)
+"%PYEXE%" -B -X utf8 "%INSTALLER%" --project-dir "!PROJ!"
 set "RC=%ERRORLEVEL%"
 echo.
 pause

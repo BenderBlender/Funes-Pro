@@ -772,6 +772,194 @@ class FunesProTestSuite(unittest.TestCase):
         self.assertGreaterEqual(files_checked, 10)
         self.assertFalse((fp._user_home() / ".funes").exists(), msg="~/.funes must never be created")
 
+    def test_06_standalone_isolation_cross_project_guard_and_mode_switch(self) -> None:
+        # 1. Cross-project `--shared-engine` pointing to another project's work/funes is blocked by default.
+        donor_proj = self.tmp_root / "OtherProj"
+        donor_funes = donor_proj / "work" / "funes"
+        donor_bin = donor_funes / "bin" / ("funes.exe" if os.name == "nt" else "funes")
+        donor_bin.parent.mkdir(parents=True, exist_ok=True)
+        donor_bin.write_bytes(b"fake-bin")
+        for repo in (
+            "models--Alibaba-NLP--gte-reranker-modernbert-base",
+            "models--intfloat--multilingual-e5-small",
+        ):
+            repo_dir = donor_funes / "models" / "hub" / repo
+            repo_dir.mkdir(parents=True, exist_ok=True)
+            (repo_dir / "config.json").write_text("{}", encoding="utf-8")
+
+        proj = self._create_mock_project("IsolatedProj")
+        tmp_dir = self.tmp_root / "iso_tmp"
+        rc_blocked = _install_with_args(
+            [
+                "--project-dir",
+                str(proj),
+                "--slug",
+                "isolatedproj",
+                "--temp-dir",
+                str(tmp_dir),
+                "--shared-engine",
+                str(donor_funes),
+                "--skip-seed",
+            ]
+        )
+        self.assertEqual(rc_blocked, 2)
+        self.assertFalse((proj / "tools" / "funes_pro_config.json").exists())
+
+        # Subpath inside another project's work/funes must also be blocked.
+        rc_blocked_sub = _install_with_args(
+            [
+                "--project-dir",
+                str(proj),
+                "--slug",
+                "isolatedproj",
+                "--temp-dir",
+                str(tmp_dir),
+                "--shared-engine",
+                str(donor_funes / "models"),
+                "--skip-seed",
+            ]
+        )
+        self.assertEqual(rc_blocked_sub, 2)
+
+        # Explicit opt-in flag still works for intentional cross-project sharing.
+        rc_allowed = _install_with_args(
+            [
+                "--project-dir",
+                str(proj),
+                "--slug",
+                "isolatedproj",
+                "--temp-dir",
+                str(tmp_dir),
+                "--shared-engine",
+                str(donor_funes),
+                "--allow-cross-project-shared-engine",
+                "--skip-seed",
+            ]
+        )
+        self.assertEqual(rc_allowed, 0)
+        cfg_shared = json.loads((proj / "tools" / "funes_pro_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(Path(cfg_shared["engine_bin"]), donor_bin.resolve())
+
+        # Seed a stale models_ready.json reflecting the shared donor engine.
+        mr_path = proj / "work" / "funes" / "state" / "models_ready.json"
+        mr_path.parent.mkdir(parents=True, exist_ok=True)
+        mr_path.write_text(
+            json.dumps(
+                {
+                    "locked_at_utc": "2026-01-01T00:00:00Z",
+                    "embedding_model": fp.MULTILINGUAL_MODEL_ID,
+                    "hub_cache": str(donor_funes / "models" / "hub"),
+                    "shared_engine": True,
+                    "cached_models": [
+                        "models--Alibaba-NLP--gte-reranker-modernbert-base",
+                        "models--intfloat--multilingual-e5-small",
+                    ],
+                    "cache_bytes": 4,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # 2. Switch to standalone via `--seed-from-engine --skip-seed`: copies bytes & updates models_ready.json.
+        rc_switch = _install_with_args(
+            [
+                "--project-dir",
+                str(proj),
+                "--slug",
+                "isolatedproj",
+                "--temp-dir",
+                str(tmp_dir),
+                "--seed-from-engine",
+                str(donor_funes),
+                "--skip-seed",
+            ]
+        )
+        self.assertEqual(rc_switch, 0)
+        cfg_local = json.loads((proj / "tools" / "funes_pro_config.json").read_text(encoding="utf-8"))
+        expected_bin = (proj / "work" / "funes" / "bin" / donor_bin.name).resolve()
+        expected_hub = (proj / "work" / "funes" / "models" / "hub").resolve()
+        self.assertEqual(Path(cfg_local["engine_bin"]).resolve(), expected_bin)
+        self.assertTrue(expected_bin.is_file())
+        self.assertEqual(Path(cfg_local["models_dir"]).resolve(), expected_hub.parent)
+
+        mr_after = json.loads(mr_path.read_text(encoding="utf-8"))
+        self.assertFalse(mr_after["shared_engine"])
+        self.assertEqual(Path(mr_after["hub_cache"]).resolve(), expected_hub)
+        self.assertEqual(mr_after["locked_at_utc"], "2026-01-01T00:00:00Z")
+
+        skill_txt = (proj / ".agents" / "skills" / "isolatedproj-funes" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertNotIn("OtherProj", skill_txt)
+        self.assertNotIn("OtherProj", json.dumps(cfg_local))
+        self.assertNotIn("OtherProj", mr_path.read_text(encoding="utf-8"))
+
+        # 3. Switching back to unseeded standalone removes stale mismatched models_ready.json.
+        unseeded_proj = self._create_mock_project("UnseededProj")
+        unseeded_mr = unseeded_proj / "work" / "funes" / "state" / "models_ready.json"
+        unseeded_mr.parent.mkdir(parents=True, exist_ok=True)
+        unseeded_mr.write_text(
+            json.dumps(
+                {
+                    "hub_cache": str(donor_funes / "models" / "hub"),
+                    "shared_engine": True,
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            _install_with_args(
+                [
+                    "--project-dir",
+                    str(unseeded_proj),
+                    "--slug",
+                    "unseededproj",
+                    "--temp-dir",
+                    str(tmp_dir),
+                    "--skip-seed",
+                ]
+            ),
+            0,
+        )
+        self.assertFalse(unseeded_mr.exists())
+
+        # 4. Probe env helper isolates FUNES_HOME / HF_HOME / TEMP and strips tokens.
+        os_env_bak = os.environ.get("HF_TOKEN")
+        try:
+            os.environ["HF_TOKEN"] = "dummy-should-strip"
+            probe_env = install_project._build_isolated_probe_env(tmp_dir / "probe")
+        finally:
+            if os_env_bak is None:
+                os.environ.pop("HF_TOKEN", None)
+            else:
+                os.environ["HF_TOKEN"] = os_env_bak
+        self.assertEqual(probe_env["FUNES_NO_TELEMETRY"], "1")
+        self.assertEqual(probe_env["DO_NOT_TRACK"], "1")
+        self.assertNotIn("HF_TOKEN", probe_env)
+        self.assertTrue(probe_env["FUNES_HOME"].startswith(str(tmp_dir / "probe")))
+
+        # 5. Neutral shared dir (not under work/funes) is still allowed cleanly.
+        neutral_dir = self.tmp_root / "FunesSharedEngine"
+        (neutral_dir / "bin").mkdir(parents=True, exist_ok=True)
+        neutral_proj = self._create_mock_project("NeutralProj")
+        self.assertEqual(
+            _install_with_args(
+                [
+                    "--project-dir",
+                    str(neutral_proj),
+                    "--slug",
+                    "neutralproj",
+                    "--temp-dir",
+                    str(tmp_dir),
+                    "--shared-engine",
+                    str(neutral_dir),
+                    "--skip-seed",
+                ]
+            ),
+            0,
+        )
+        self.assertTrue((neutral_proj / "tools" / "funes_pro_config.json").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

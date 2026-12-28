@@ -66,6 +66,11 @@ Antigravity усекает каждый файл правил до первых 
 
 ---
 
-## 5. Экономия места через `--shared-engine`
+## 5. Автономность по умолчанию и opt-in `--shared-engine`
 
-На Windows `hf-hub` копирует файлы моделей байтами (0 симлинков): кэш двух моделей (`multilingual-e5-small` + `gte-reranker-modernbert-base`) занимает ~`2.08` ГБ, плюс бинарник `funes.exe` ~`246` МБ. Режим `--shared-engine` позволяет держать **одну** общую копию движка и моделей на диске, сохраняя у каждого проекта полностью независимую базу `work/funes/home/` (тексты, векторы, спулы, замки и логи).
+На Windows `hf-hub` копирует файлы моделей байтами (0 симлинков): кэш двух моделей (`multilingual-e5-small` + `gte-reranker-modernbert-base`) занимает ~`2.03` ГБ, плюс бинарник `funes.exe` ~`246` МБ.
+
+- **По умолчанию (`v1.1.1+`)** каждый проект получает полностью автономную копию `bin/`, `models/hub/` и `home/` строго внутри `<проект>/work/funes/` (`shared_engine: false`).
+- **Защита от межпроектной сцепки:** установщик отклоняет `--shared-engine`, если путь указывает внутрь `<ДругойПроект>/work/funes/` (переопределяется только явным `--allow-cross-project-shared-engine`). Для разового офлайн-копирования без привязки используйте `--seed-from-engine`.
+- **Чистое переключение режимов и `doctor`:** при повторной установке (в том числе с `--skip-seed`) устаревший `work/funes/state/models_ready.json` автоматически обновляется (если новые модели уже на месте) или удаляется (чтобы `HF_HUB_OFFLINE=1` не заблокировал докачку). `doctor` возвращает `models_dir` и `models_ready_matches_config`.
+- **Изоляция проверки `--version`:** `download_funes_binary()` запускает `funes --version` с изолированными `FUNES_HOME`, `HF_HOME`, `TEMP`/`TMP`/`TMPDIR`, `DO_NOT_TRACK=1` и `FUNES_NO_TELEMETRY=1`, исключая создание `~/.funes/install-id`.

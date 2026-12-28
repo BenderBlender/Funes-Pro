@@ -4,36 +4,47 @@
 
 ---
 
-## 1. Изолированная установка в новый проект
+## 1. Автономная установка строго в свой проект (рекомендуется)
 
 ```text
-Установи проектно-локальную память Funes-Pro в текущий проект.
+Установи проектно-локальную память Funes-Pro в текущий проект СТРОГО АВТОНОМНО.
 Репозиторий установщика: <ПУТЬ_К_FUNES_PRO> (если нет локально — склонируй https://github.com/BenderBlender/Funes-Pro.git).
 
 Требования:
-1. Не трогай глобальные конфиги (~/.gemini/config/, ~/.codex/, ~/.funes) и системный кэш Hugging Face.
-2. Запусти:
+1. НЕ используй `--shared-engine` и НЕ привязывай этот проект к `work\funes\` других проектов.
+2. Не трогай глобальные конфиги (~/.gemini/config/, ~/.codex/, ~/.funes), системный кэш Hugging Face и не вызывай `funes.exe` напрямую вне `tools/funes_pro.py` (иначе появится `~/.funes/install-id`).
+3. Запусти:
    python -B -X utf8 "<ПУТЬ_К_FUNES_PRO>\install_project.py" --project-dir "<ПУТЬ_К_ПРОЕКТУ>" --rules-file "AGENTS.md" --temp-dir "<ПУТЬ_К_ВРЕМЕННОЙ_ПАПКЕ>"
-3. Проверь, что `tools/funes_pro.py doctor` вернул exit 0, `locked_embedding_model` = `intfloat/multilingual-e5-small`, `userprofile_dot_funes_exists` = `false`, и `work/funes/` добавлен в `.gitignore`.
-4. Напомни мне активировать интеграцию в используемых харнесах: переоткрыть проект в Antigravity, выполнить `/hooks` в Codex и подтвердить MCP-сервер `<slug>-funes` из `.mcp.json` в Claude Code (если он не нужен — передай `--no-claude`).
+   (Если нужно избежать скачивания из сети, можно добавить `--seed-from-engine "<ПАПКА>"` для разового офлайн-копирования байт-в-байт без привязки к источнику.)
+4. Проверь, что `tools/funes_pro.py doctor` вернул:
+   - `exit 0`
+   - `shared_engine` = `false`
+   - `engine_bin` и `models_dir` находятся внутри `<ПУТЬ_К_ПРОЕКТУ>\work\funes\`
+   - `models_ready_matches_config` = `true`
+   - `locked_embedding_model` = `intfloat/multilingual-e5-small`
+   - `userprofile_dot_funes_exists` = `false`
+   - `work/funes/` добавлен в `.gitignore`.
+5. Напомни мне активировать интеграцию в используемых харнесах: переоткрыть проект в Antigravity, выполнить `/hooks` в Codex и подтвердить MCP-сервер `<slug>-funes` из `.mcp.json` в Claude Code (если он не нужен — передай `--no-claude`).
 ```
 
 ---
 
-## 2. Подключение второго/третьего проекта через `--shared-engine` (экономия ~2.3 ГБ)
+## 2. Opt-in: нейтральный общий движок (`--shared-engine`, только по явному запросу)
 
 ```text
-Подключи память Funes-Pro к этому проекту в режиме общего движка (`--shared-engine`), чтобы не дублировать `funes.exe` и модели (~2.3 ГБ), но сохранить полностью отдельный индекс чатов этого проекта.
+Подключи память Funes-Pro к этому проекту через нейтральную общую папку движка (`--shared-engine`), НЕ привязывая его к `work\funes\` какого-либо другого проекта.
 
-1. Общий движок: <ПУТЬ_К_ОБЩЕМУ_ДВИЖКУ> (папка, внутри которой есть `bin\funes.exe` и `models\hub\`).
+1. Нейтральная общая папка: <ПУТЬ_К_НЕЙТРАЛЬНОМУ_ДВИЖКУ> (например, `D:\FunesSharedEngine`, внутри которой есть `bin\funes.exe` и `models\hub\`).
 2. Запусти:
-   python -B -X utf8 "<ПУТЬ_К_FUNES_PRO>\install_project.py" --project-dir "<ПУТЬ_К_ПРОЕКТУ>" --shared-engine "<ПУТЬ_К_ОБЩЕМУ_ДВИЖКУ>"
+   python -B -X utf8 "<ПУТЬ_К_FUNES_PRO>\install_project.py" --project-dir "<ПУТЬ_К_ПРОЕКТУ>" --shared-engine "<ПУТЬ_К_НЕЙТРАЛЬНОМУ_ДВИЖКУ>"
+   (Если вместо общей папки нужна полная автономия без повторного скачивания, используй `--seed-from-engine`.)
 3. Проверь через `tools/funes_pro.py doctor`, что:
    - `shared_engine` = `true`
+   - `models_ready_matches_config` = `true`
    - `chunks_lance_exists` = `true` (индекс лежит внутри `work/funes/home/` именно этого проекта)
    - `locked_embedding_model` = `intfloat/multilingual-e5-small`
    - `userprofile_dot_funes_exists` = `false`.
-4. Ничего не меняй в исходном проекте-доноре движка.
+4. Ничего не меняй в исходной папке движка.
 ```
 
 ---

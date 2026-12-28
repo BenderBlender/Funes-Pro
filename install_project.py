@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Non-destructive, idempotent installer for Funes-Pro project-local memory.
 
-Installs isolated Antigravity + Codex session memory into any local project:
+Installs isolated Antigravity + Codex + Claude Code session memory strictly
+inside each project (`<project>/work/funes/`):
 - Copies standalone `tools/funes_pro.py`, `tools/funes_pro_hook.py`,
   `tools/funes_pro_mcp.py`, and generates `tools/funes_pro_config.json`.
 - Creates a single skill at `.agents/skills/<slug>-funes/SKILL.md` (never
   duplicated inside the plugin folder).
 - Creates `.agents/plugins/<slug>-funes/{plugin.json,mcp_config.json,hooks.json,rules/AGENTS.md}`.
 - Non-destructively merges `.agents/plugins.json`, `.codex/config.toml`,
-  `.codex/hooks.json`, and `.gitignore` (ensuring `work/funes/` is ignored).
-- Supports `--shared-engine <DIR>` to reuse one local `funes` binary and ~2 GB
-  multilingual model cache across many projects with separate Lance indexes.
+  `.codex/hooks.json`, `.mcp.json`, `.claude/settings.local.json`, and
+  `.gitignore` (ensuring `work/funes/` is ignored).
+- Standalone by default: every project gets its own `bin/funes(.exe)`,
+  `models/hub/`, and `home/` index under `<project>/work/funes/`.
+- Supports `--seed-from-engine <DIR>` for a one-time offline byte copy (no
+  links left behind) and opt-in `--shared-engine <NEUTRAL_DIR>` only when
+  explicitly requested (linking to another project's `work/funes` is blocked
+  unless `--allow-cross-project-shared-engine` is passed).
 - Never modifies global IDE configs (`~/.gemini/config/`, `~/.codex/`) or `~/.funes`.
 """
 from __future__ import annotations
@@ -134,6 +140,79 @@ def _atomic_replace_binary(staged: Path, target: Path) -> None:
         pass
 
 
+def _build_isolated_probe_env(staging_dir: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    probe_home = staging_dir / "home"
+    probe_home.mkdir(parents=True, exist_ok=True)
+    tmp_str = str(staging_dir)
+    env.update(
+        {
+            "FUNES_HOME": str(probe_home),
+            "HF_HOME": str(staging_dir / "models"),
+            "TEMP": tmp_str,
+            "TMP": tmp_str,
+            "TMPDIR": tmp_str,
+            "DO_NOT_TRACK": "1",
+            "FUNES_NO_TELEMETRY": "1",
+            "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1",
+            "NO_COLOR": "1",
+        }
+    )
+    for key in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HUGGINGFACE_TOKEN"):
+        env.pop(key, None)
+    return env
+
+
+def _is_other_project_funes_dir(shared_dir: Path, project_root: Path) -> bool:
+    root_resolved = project_root.resolve()
+    resolved = shared_dir.resolve()
+    for cand in (resolved, *resolved.parents):
+        if cand.name.lower() == "funes" and cand.parent.name.lower() == "work":
+            owner = cand.parent.parent.resolve()
+            if owner != root_resolved:
+                return True
+    return False
+
+
+def sync_models_ready_metadata(cfg: fp.FunesConfig) -> None:
+    """Ensure existing `models_ready.json` never retains stale engine/hub paths."""
+    mr_path = cfg.models_ready_path
+    if not mr_path.is_file():
+        return
+    try:
+        old = json.loads(mr_path.read_text(encoding="utf-8"))
+        if not isinstance(old, dict):
+            old = {}
+    except (OSError, json.JSONDecodeError):
+        old = {}
+
+    old_hub = fp.normalize_path_for_match(str(old.get("hub_cache") or ""))
+    cur_hub = fp.normalize_path_for_match(str(cfg.hub_cache))
+    old_shared = old.get("shared_engine")
+    if old_hub == cur_hub and old_shared is cfg.is_shared_engine:
+        return
+
+    cache_info = fp._model_cache_summary(cfg)
+    if cfg.engine_bin.is_file() and len(cache_info["dirs"]) >= 2:
+        updated = {
+            "locked_at_utc": old.get("locked_at_utc"),
+            "embedding_model": fp.get_locked_embedding_model(cfg) or cfg.embedding_model,
+            "hub_cache": str(cfg.hub_cache),
+            "shared_engine": cfg.is_shared_engine,
+            "cached_models": cache_info["dirs"],
+            "cache_bytes": cache_info["total_bytes"],
+        }
+        mr_path.write_text(
+            json.dumps(updated, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        print(f"Updated models_ready.json -> hub_cache={cfg.hub_cache} (shared={cfg.is_shared_engine})")
+    else:
+        mr_path.unlink(missing_ok=True)
+        print(f"Removed stale models_ready.json (pointed to {old.get('hub_cache')!r})")
+
+
 def download_funes_binary(target_bin: Path, version: str, temp_dir: Path) -> None:
     asset = _detect_release_asset()
     ua = "funes-pro-installer/1.0"
@@ -177,6 +256,7 @@ def download_funes_binary(target_bin: Path, version: str, temp_dir: Path) -> Non
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_isolated_probe_env(staging),
             creationflags=fp.CREATE_NO_WINDOW,
             timeout=15,
         )
@@ -567,6 +647,20 @@ def install_project(args: argparse.Namespace) -> int:
         return 1
 
     if shared_dir:
+        if (
+            not args.allow_cross_project_shared_engine
+            and _is_other_project_funes_dir(shared_dir, project_root)
+        ):
+            print(
+                f"ERROR: refusing to link --shared-engine to another project's work/funes directory: {shared_dir}\n"
+                "Funes-Pro installs strictly standalone per project by default.\n"
+                "  - Standalone (download/use own engine): omit --shared-engine\n"
+                "  - One-time offline copy without linking: use --seed-from-engine <DIR>\n"
+                "  - Dedicated neutral shared folder: pass e.g. D:\\FunesSharedEngine\n"
+                "  - Override intentionally (not recommended): add --allow-cross-project-shared-engine",
+                file=sys.stderr,
+            )
+            return 2
         engine_bin = shared_dir / "bin" / _bin_name()
         models_dir = shared_dir / "models"
         if not engine_bin.is_file():
@@ -598,6 +692,7 @@ def install_project(args: argparse.Namespace) -> int:
         python_exe=python_exe,
     )
     fp.ensure_runtime_dirs(cfg)
+    sync_models_ready_metadata(cfg)
 
     # 1. Copy standalone scripts + config into <project>/tools/
     tools_dir = project_root / "tools"
@@ -761,8 +856,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rules-file", default=fp.DEFAULT_RULES_FILE, help="Authoritative rules file (default: AGENTS.md)")
     p.add_argument("--extra-rules-hint", default="", help="Optional extra hint appended to guard banner")
     p.add_argument("--extra-root", action="append", default=[], help="Extra allowed workspace root (repeatable)")
-    p.add_argument("--shared-engine", help="Shared dir containing bin/funes(.exe) + models/hub/ (read-only reuse)")
-    p.add_argument("--seed-from-engine", help="Copy funes binary + models/hub/ from an existing local dir")
+    p.add_argument(
+        "--shared-engine",
+        help="Opt-in only: dedicated neutral dir with bin/funes(.exe) + models/hub/ (cross-project work/funes is blocked by default)",
+    )
+    p.add_argument(
+        "--allow-cross-project-shared-engine",
+        action="store_true",
+        help="Explicitly allow --shared-engine to point inside another project's work/funes directory (not recommended)",
+    )
+    p.add_argument(
+        "--seed-from-engine",
+        help="One-time offline byte copy of funes binary + models/hub/ into <project>/work/funes/ (no links left behind)",
+    )
     p.add_argument("--temp-dir", help="Custom temp directory (default: <project>/work/funes/tmp)")
     p.add_argument("--python-exe", help="Python 3.10+ executable path (default: current interpreter)")
     p.add_argument("--english", action="store_true", help="Use English-only BAAI/bge-small-en-v1.5 instead of multilingual")

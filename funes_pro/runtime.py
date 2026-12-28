@@ -168,7 +168,7 @@ class FunesConfig:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "version": "1.1.0",
+            "version": "1.1.1",
             "project_name": self.project_name,
             "slug": self.slug,
             "project_root": str(self.project_root),
@@ -1586,6 +1586,28 @@ def cmd_doctor(cfg: FunesConfig) -> int:
     ensure_runtime_dirs(cfg)
     locked = get_locked_embedding_model(cfg)
     chunks_exists = (cfg.funes_home / "memory" / "chunks.lance").exists()
+    models_ready_matches = True
+    models_ready_hub: str | None = None
+    mr_check_path = (
+        cfg.models_ready_path
+        if cfg.models_ready_path.is_file()
+        else (cfg.shared_models_ready_path if cfg.is_shared_engine and cfg.shared_models_ready_path.is_file() else None)
+    )
+    if mr_check_path is not None:
+        try:
+            mr_data = json.loads(mr_check_path.read_text(encoding="utf-8"))
+            if isinstance(mr_data, dict):
+                raw_hub = mr_data.get("hub_cache")
+                if isinstance(raw_hub, str) and raw_hub.strip():
+                    models_ready_hub = raw_hub
+                    models_ready_matches = normalize_path_for_match(raw_hub) == normalize_path_for_match(
+                        str(cfg.hub_cache)
+                    )
+                if mr_check_path == cfg.models_ready_path and "shared_engine" in mr_data:
+                    models_ready_matches = models_ready_matches and (mr_data.get("shared_engine") is cfg.is_shared_engine)
+        except (OSError, json.JSONDecodeError):
+            models_ready_matches = False
+
     checks: dict[str, Any] = {
         "project_name": cfg.project_name,
         "slug": cfg.slug,
@@ -1593,7 +1615,10 @@ def cmd_doctor(cfg: FunesConfig) -> int:
         "shared_engine": cfg.is_shared_engine,
         "engine_bin": str(cfg.engine_bin),
         "engine_bin_exists": cfg.engine_bin.is_file(),
+        "models_dir": str(cfg.models_dir),
         "models_ready_exists": models_ready_exists(cfg),
+        "models_ready_hub_cache": models_ready_hub,
+        "models_ready_matches_config": models_ready_matches,
         "chunks_lance_exists": chunks_exists,
         "locked_embedding_model": locked,
         "expected_embedding_model": cfg.embedding_model,
@@ -1613,6 +1638,7 @@ def cmd_doctor(cfg: FunesConfig) -> int:
     ok = (
         checks["engine_bin_exists"]
         and checks["models_ready_exists"]
+        and checks["models_ready_matches_config"]
         and checks["chunks_lance_exists"]
         and model_ok
         and not checks["userprofile_dot_funes_exists"]
